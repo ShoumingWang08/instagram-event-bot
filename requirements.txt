@@ -1,4 +1,5 @@
 fastapi
 uvicorn
 httpx
+google-generativeai
 python-dotenv

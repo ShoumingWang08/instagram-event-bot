@@ -1,7 +1,10 @@
 import os
+import json
+from typing import Optional
 from dotenv import load_dotenv
 import httpx
 from fastapi import FastAPI, Request, Response
+import google.generativeai as genai
 
 load_dotenv()
 
@@ -12,8 +15,60 @@ app = FastAPI()
 # -------------------------------------------------------------------
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "my_flyer_bot_token")
 PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOT_ACCOUNT_ID = os.getenv("BOT_ACCOUNT_ID", "17841470369222547")
 # -------------------------------------------------------------------
+
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel("gemini-flash-lite-latest")
+
+
+async def parse_flyer(image_url: str) -> Optional[dict]:
+    if not image_url or not image_url.startswith("http"):
+        print(f"[ERROR] Invalid image URL: {image_url}")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as http_client:
+            image_resp = await http_client.get(image_url)
+    except httpx.HTTPError as e:
+        print(f"[ERROR] Could not download image: {e}")
+        return None
+    if image_resp.status_code != 200:
+        print(f"[ERROR] Could not download image: {image_resp.status_code}")
+        return None
+    image_bytes = image_resp.content
+    mime_type = image_resp.headers.get("content-type", "").split(";")[0].strip()
+    if not mime_type.startswith("image/"):
+        mime_type = "image/jpeg"
+
+    prompt = (
+        "Extract event details from this flyer. Return ONLY valid raw JSON with no Markdown fences: "
+        "{"
+        '"event_name": "...", '
+        '"event_date": "e.g. Wednesday, Oct 14th", '
+        '"event_time": "e.g. 9:00 PM", '
+        '"location": "e.g. Livingston MPR", '
+        '"summary": "Short 1 sentence summary"'
+        "}. "
+        "If any detail is missing, write 'Not specified'."
+    )
+
+    try:
+        response = await model.generate_content_async(
+            [{"mime_type": mime_type, "data": image_bytes}, prompt]
+        )
+        raw_text = response.text.strip()
+        if raw_text.startswith("```"):
+            raw_text = raw_text.split("\n", 1)[-1].rsplit("\n", 1)[0].strip()
+        event_data = json.loads(raw_text)
+        if not isinstance(event_data, dict):
+            print(f"[ERROR] Gemini returned non-object JSON: {raw_text[:200]}")
+            return None
+        return {key: str(value) for key, value in event_data.items() if value is not None}
+    except Exception as e:
+        print(f"[ERROR] Gemini extraction failed: {e}")
+        return None
 
 
 async def send_instagram_message(recipient_id: str, text: str):
@@ -65,8 +120,29 @@ async def handle_webhook(request: Request):
             if not sender_id or sender_id == BOT_ACCOUNT_ID:
                 continue
 
-            text_body = (message.get("text") or "").strip().lower()
-            if text_body:
+            raw_text = (message.get("text") or "").strip()
+            text_body = raw_text.lower()
+            attachments = message.get("attachments", [])
+            image_url = None
+
+            for attachment in attachments:
+                if attachment.get("type") == "image":
+                    image_url = attachment.get("payload", {}).get("url")
+                    break
+
+            if image_url:
+                event_data = await parse_flyer(image_url)
+                if event_data:
+                    reply = (
+                        f"📅 {event_data.get('event_name')}\n"
+                        f"{event_data.get('event_date')}, {event_data.get('event_time')}\n"
+                        f"{event_data.get('location')}\n\n"
+                        f"{event_data.get('summary')}"
+                    )
+                else:
+                    reply = "Could not parse event details from this flyer. Please try another image."
+                await send_instagram_message(sender_id, reply)
+            elif text_body:
                 await send_instagram_message(
                     sender_id, "Hi! Send me an event flyer and I'll read it for you."
                 )
