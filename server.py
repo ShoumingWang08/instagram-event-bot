@@ -1,5 +1,6 @@
 import os
 import json
+import sqlite3
 from typing import Optional
 from dotenv import load_dotenv
 import httpx
@@ -17,10 +18,54 @@ VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "my_flyer_bot_token")
 PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOT_ACCOUNT_ID = os.getenv("BOT_ACCOUNT_ID", "17841470369222547")
+DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar.db")
 # -------------------------------------------------------------------
 
 genai.configure(api_key=GEMINI_API_KEY)
 model = genai.GenerativeModel("gemini-flash-lite-latest")
+
+
+def init_db():
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                event_name TEXT,
+                event_date TEXT,
+                event_time TEXT,
+                location TEXT,
+                summary TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """
+        )
+        conn.commit()
+
+
+init_db()
+
+
+def save_event(user_id: str, event_data: dict):
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO events (user_id, event_name, event_date, event_time, location, summary)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """,
+            (
+                user_id,
+                event_data.get("event_name", "Untitled Event"),
+                event_data.get("event_date", "Not specified"),
+                event_data.get("event_time", "Not specified"),
+                event_data.get("location", "Not specified"),
+                event_data.get("summary", ""),
+            ),
+        )
+        conn.commit()
 
 
 async def parse_flyer(image_url: str) -> Optional[dict]:
@@ -133,11 +178,11 @@ async def handle_webhook(request: Request):
             if image_url:
                 event_data = await parse_flyer(image_url)
                 if event_data:
+                    save_event(sender_id, event_data)
                     reply = (
-                        f"📅 {event_data.get('event_name')}\n"
-                        f"{event_data.get('event_date')}, {event_data.get('event_time')}\n"
-                        f"{event_data.get('location')}\n\n"
-                        f"{event_data.get('summary')}"
+                        f"✅ {event_data.get('event_name', 'Untitled Event')} "
+                        f"({event_data.get('event_date')}, {event_data.get('event_time')}, "
+                        f"{event_data.get('location', 'Not specified')}) added to database."
                     )
                 else:
                     reply = "Could not parse event details from this flyer. Please try another image."
