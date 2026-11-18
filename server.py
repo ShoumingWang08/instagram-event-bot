@@ -68,6 +68,37 @@ def save_event(user_id: str, event_data: dict):
         conn.commit()
 
 
+def get_user_schedule(user_id: str) -> str:
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, event_name, event_date, event_time, location
+            FROM events
+            WHERE user_id = ?
+            ORDER BY id ASC
+        """,
+            (user_id,),
+        )
+        rows = cursor.fetchall()
+
+    if not rows:
+        return "Your schedule is empty! Send me an event flyer or shared post to add one."
+
+    schedule_lines = ["YOUR SAVED EVENTS SCHEDULE:"]
+    for idx, (event_id, name, event_date, event_time, loc) in enumerate(rows, start=1):
+        display_name = (name or "Untitled Event").strip()
+        schedule_lines.append(
+            f"\n{idx}.\n\n"
+            f"{display_name}\n"
+            f"{event_date}\n"
+            f"{event_time}\n"
+            f"{loc}"
+        )
+
+    return "\n".join(schedule_lines)
+
+
 async def parse_flyer(image_url: str) -> Optional[dict]:
     if not image_url or not image_url.startswith("http"):
         print(f"[ERROR] Invalid image URL: {image_url}")
@@ -182,14 +213,14 @@ async def handle_webhook(request: Request):
                     reply = (
                         f"✅ {event_data.get('event_name', 'Untitled Event')} "
                         f"({event_data.get('event_date')}, {event_data.get('event_time')}, "
-                        f"{event_data.get('location', 'Not specified')}) added to database."
+                        f"{event_data.get('location', 'Not specified')}) added to database.\n\n"
+                        f"Type 'schedule' anytime to view your full list."
                     )
                 else:
                     reply = "Could not parse event details from this flyer. Please try another image."
                 await send_instagram_message(sender_id, reply)
-            elif text_body:
-                await send_instagram_message(
-                    sender_id, "Hi! Send me an event flyer and I'll read it for you."
-                )
+
+            elif text_body in ["schedule", "sched", "events", "list"]:
+                await send_instagram_message(sender_id, get_user_schedule(sender_id))
 
     return Response(content="EVENT_RECEIVED", status_code=200)
