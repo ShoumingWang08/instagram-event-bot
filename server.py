@@ -96,7 +96,45 @@ def get_user_schedule(user_id: str) -> str:
             f"{loc}"
         )
 
+    schedule_lines.append(
+        "\n\n--------------------\n\n"
+        "Tips:\n"
+        "- Type 'delete <#>' to remove an item (e.g. 'delete 1')\n"
+        "- Type 'clear' to reset all"
+    )
     return "\n".join(schedule_lines)
+
+
+def delete_user_event_by_index(user_id: str, index: int) -> str:
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, event_name, event_date
+            FROM events
+            WHERE user_id = ?
+            ORDER BY id ASC
+        """,
+            (user_id,),
+        )
+        rows = cursor.fetchall()
+
+        if index < 1 or index > len(rows):
+            return f"❌ Invalid event number. You have {len(rows)} event(s) saved. Type 'schedule' to check."
+
+        target_id, target_name, _ = rows[index - 1]
+        cursor.execute("DELETE FROM events WHERE id = ? AND user_id = ?", (target_id, user_id))
+        conn.commit()
+
+    return f"🗑️ Removed #{index} ({target_name}) from your schedule!"
+
+
+def clear_user_schedule(user_id: str) -> str:
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM events WHERE user_id = ?", (user_id,))
+        conn.commit()
+    return "🗑️ Your calendar schedule has been cleared!"
 
 
 async def parse_flyer(image_url: str) -> Optional[dict]:
@@ -222,5 +260,18 @@ async def handle_webhook(request: Request):
 
             elif text_body in ["schedule", "sched", "events", "list"]:
                 await send_instagram_message(sender_id, get_user_schedule(sender_id))
+
+            elif text_body.startswith("delete ") or text_body.startswith("del "):
+                parts = text_body.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    result_msg = delete_user_event_by_index(sender_id, int(parts[1]))
+                    await send_instagram_message(sender_id, result_msg)
+                else:
+                    await send_instagram_message(
+                        sender_id, "Usage: type 'delete 1' to remove event #1."
+                    )
+
+            elif text_body in ["clear", "reset"]:
+                await send_instagram_message(sender_id, clear_user_schedule(sender_id))
 
     return Response(content="EVENT_RECEIVED", status_code=200)
