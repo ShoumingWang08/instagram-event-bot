@@ -1,10 +1,11 @@
 import os
 import json
 import sqlite3
+from collections import OrderedDict
 from typing import Optional
 from dotenv import load_dotenv
 import httpx
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, BackgroundTasks
 import google.generativeai as genai
 
 load_dotenv()
@@ -19,6 +20,9 @@ PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOT_ACCOUNT_ID = os.getenv("BOT_ACCOUNT_ID", "17841470369222547")
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar.db")
+
+PROCESSED_MIDS: "OrderedDict[str, None]" = OrderedDict()
+MAX_PROCESSED_MIDS = 1000
 # -------------------------------------------------------------------
 
 genai.configure(api_key=GEMINI_API_KEY)
@@ -202,6 +206,28 @@ async def send_instagram_message(recipient_id: str, text: str):
             print(f"---> [BOT] Reply successfully sent to {recipient_id}!\n")
 
 
+async def process_flyer_task(sender_id: str, image_url: str):
+    print(f"\n---> [BOT] Processing flyer in background for {sender_id}...")
+    event_data = await parse_flyer(image_url)
+
+    if event_data:
+        save_event(sender_id, event_data)
+        event_name = event_data.get("event_name", "Untitled Event")
+        event_loc = event_data.get("location", "Not specified")
+
+        confirmation = (
+            f"✅ {event_name} ({event_data.get('event_date')}, "
+            f"{event_data.get('event_time')}, {event_loc}) added to database.\n\n"
+            f"Type 'schedule' anytime to view your full list."
+        )
+        await send_instagram_message(sender_id, confirmation)
+    else:
+        await send_instagram_message(
+            sender_id,
+            "Could not parse event details from this flyer. Please try another image.",
+        )
+
+
 @app.get("/webhook")
 async def verify_webhook(request: Request):
     params = request.query_params
@@ -215,7 +241,7 @@ async def verify_webhook(request: Request):
 
 
 @app.post("/webhook")
-async def handle_webhook(request: Request):
+async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     data = await request.json()
 
     if data.get("object") != "instagram":
@@ -227,6 +253,15 @@ async def handle_webhook(request: Request):
                 continue
 
             message = messaging.get("message", {})
+            mid = message.get("mid")
+
+            if mid and mid in PROCESSED_MIDS:
+                continue
+            if mid:
+                PROCESSED_MIDS[mid] = None
+                if len(PROCESSED_MIDS) > MAX_PROCESSED_MIDS:
+                    PROCESSED_MIDS.popitem(last=False)  # drop the oldest
+
             if message.get("is_echo"):
                 continue
 
@@ -240,38 +275,33 @@ async def handle_webhook(request: Request):
             image_url = None
 
             for attachment in attachments:
-                if attachment.get("type") == "image":
-                    image_url = attachment.get("payload", {}).get("url")
+                att_type = attachment.get("type")
+                payload = attachment.get("payload", {})
+
+                if att_type == "image":
+                    image_url = payload.get("url")
                     break
 
             if image_url:
-                event_data = await parse_flyer(image_url)
-                if event_data:
-                    save_event(sender_id, event_data)
-                    reply = (
-                        f"✅ {event_data.get('event_name', 'Untitled Event')} "
-                        f"({event_data.get('event_date')}, {event_data.get('event_time')}, "
-                        f"{event_data.get('location', 'Not specified')}) added to database.\n\n"
-                        f"Type 'schedule' anytime to view your full list."
-                    )
-                else:
-                    reply = "Could not parse event details from this flyer. Please try another image."
-                await send_instagram_message(sender_id, reply)
+                background_tasks.add_task(process_flyer_task, sender_id, image_url)
 
             elif text_body in ["schedule", "sched", "events", "list"]:
-                await send_instagram_message(sender_id, get_user_schedule(sender_id))
+                schedule_text = get_user_schedule(sender_id)
+                background_tasks.add_task(send_instagram_message, sender_id, schedule_text)
 
             elif text_body.startswith("delete ") or text_body.startswith("del "):
                 parts = text_body.split()
                 if len(parts) >= 2 and parts[1].isdigit():
-                    result_msg = delete_user_event_by_index(sender_id, int(parts[1]))
-                    await send_instagram_message(sender_id, result_msg)
+                    del_idx = int(parts[1])
+                    result_msg = delete_user_event_by_index(sender_id, del_idx)
+                    background_tasks.add_task(send_instagram_message, sender_id, result_msg)
                 else:
-                    await send_instagram_message(
-                        sender_id, "Usage: type 'delete 1' to remove event #1."
+                    background_tasks.add_task(
+                        send_instagram_message, sender_id, "Usage: type 'delete 1' to remove event #1."
                     )
 
             elif text_body in ["clear", "reset"]:
-                await send_instagram_message(sender_id, clear_user_schedule(sender_id))
+                cleared_text = clear_user_schedule(sender_id)
+                background_tasks.add_task(send_instagram_message, sender_id, cleared_text)
 
     return Response(content="EVENT_RECEIVED", status_code=200)
