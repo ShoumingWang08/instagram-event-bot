@@ -141,7 +141,7 @@ def clear_user_schedule(user_id: str) -> str:
     return "🗑️ Your calendar schedule has been cleared!"
 
 
-async def parse_flyer(image_url: str) -> Optional[dict]:
+async def parse_flyer(image_url: str, caption_text: Optional[str] = None) -> Optional[dict]:
     if not image_url or not image_url.startswith("http"):
         print(f"[ERROR] Invalid image URL: {image_url}")
         return None
@@ -171,6 +171,8 @@ async def parse_flyer(image_url: str) -> Optional[dict]:
         "}. "
         "If any detail is missing, write 'Not specified'."
     )
+    if caption_text:
+        prompt += f"\nPost caption text:\n{caption_text}"
 
     try:
         response = await model.generate_content_async(
@@ -192,23 +194,26 @@ async def parse_flyer(image_url: str) -> Optional[dict]:
 async def send_instagram_message(recipient_id: str, text: str):
     url = "https://graph.instagram.com/v21.0/me/messages"
     params = {"access_token": PAGE_ACCESS_TOKEN}
-    payload = {"recipient": {"id": recipient_id}, "message": {"text": text}}
+    chunk_size = 900
+    chunks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
 
     async with httpx.AsyncClient(timeout=15) as http_client:
-        try:
-            response = await http_client.post(url, params=params, json=payload)
-        except httpx.HTTPError as e:
-            print(f"[ERROR] Send failed: {e}")
-            return
-        if response.status_code != 200:
-            print(f"[ERROR] Send failed: {response.status_code} - {response.text}")
-        else:
-            print(f"---> [BOT] Reply successfully sent to {recipient_id}!\n")
+        for chunk in chunks:
+            payload = {"recipient": {"id": recipient_id}, "message": {"text": chunk}}
+            try:
+                response = await http_client.post(url, params=params, json=payload)
+            except httpx.HTTPError as e:
+                print(f"[ERROR] Send failed: {e}")
+                return
+            if response.status_code != 200:
+                print(f"[ERROR] Send failed: {response.status_code} - {response.text}")
+            else:
+                print(f"---> [BOT] Reply successfully sent to {recipient_id}!\n")
 
 
-async def process_flyer_task(sender_id: str, image_url: str):
+async def process_flyer_task(sender_id: str, image_url: str, caption_text: Optional[str]):
     print(f"\n---> [BOT] Processing flyer in background for {sender_id}...")
-    event_data = await parse_flyer(image_url)
+    event_data = await parse_flyer(image_url, caption_text)
 
     if event_data:
         save_event(sender_id, event_data)
@@ -273,6 +278,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             text_body = raw_text.lower()
             attachments = message.get("attachments", [])
             image_url = None
+            caption_text = None
 
             for attachment in attachments:
                 att_type = attachment.get("type")
@@ -281,9 +287,16 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
                 if att_type == "image":
                     image_url = payload.get("url")
                     break
+                elif att_type == "ig_story":
+                    image_url = payload.get("story_media_url")
+                    break
+                elif att_type == "ig_post":
+                    image_url = payload.get("url")
+                    caption_text = payload.get("title")
+                    break
 
             if image_url:
-                background_tasks.add_task(process_flyer_task, sender_id, image_url)
+                background_tasks.add_task(process_flyer_task, sender_id, image_url, caption_text)
 
             elif text_body in ["schedule", "sched", "events", "list"]:
                 schedule_text = get_user_schedule(sender_id)
