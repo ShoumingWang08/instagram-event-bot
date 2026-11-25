@@ -1,10 +1,12 @@
+import hashlib
 import os
 import json
 import re
 import sqlite3
 from collections import OrderedDict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import httpx
 from fastapi import FastAPI, Request, Response, BackgroundTasks
@@ -22,6 +24,7 @@ PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOT_ACCOUNT_ID = os.getenv("BOT_ACCOUNT_ID", "17841470369222547")
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar.db")
+EVENT_TIMEZONE = ZoneInfo(os.getenv("EVENT_TIMEZONE", "America/New_York"))
 
 PROCESSED_MIDS: "OrderedDict[str, None]" = OrderedDict()
 MAX_PROCESSED_MIDS = 1000
@@ -181,6 +184,112 @@ def clear_user_schedule(user_id: str) -> str:
         cursor.execute("DELETE FROM events WHERE user_id = ?", (user_id,))
         conn.commit()
     return "🗑️ Your calendar schedule has been cleared!"
+
+
+def escape_ical_text(value: Optional[str]) -> str:
+    escaped = (value or "").replace("\\", "\\\\")
+    escaped = escaped.replace("\r\n", "\n").replace("\r", "\n")
+    escaped = escaped.replace("\n", "\\n")
+    return escaped.replace(",", "\\,").replace(";", "\\;")
+
+
+def fold_ical_line(line: str) -> str:
+    folded_lines = []
+    current_line = ""
+    current_bytes = 0
+
+    for character in line:
+        character_bytes = len(character.encode("utf-8"))
+        if current_bytes + character_bytes > 75:
+            folded_lines.append(current_line)
+            current_line = f" {character}"
+            current_bytes = 1 + character_bytes
+        else:
+            current_line += character
+            current_bytes += character_bytes
+
+    folded_lines.append(current_line)
+    return "\r\n".join(folded_lines)
+
+
+def create_calendar_ics(user_id: str) -> tuple[str, int, int]:
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, event_name, event_date, event_time, location, summary
+            FROM events
+            WHERE user_id = ?
+            ORDER BY id ASC
+            """,
+            (user_id,),
+        )
+        rows = cursor.fetchall()
+
+    rows.sort(key=lambda row: event_date_sort_key(row[2], row[0]))
+    generated_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    user_hash = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16]
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Instagram Flyer Bot//Saved Events//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:Saved Events",
+    ]
+    included_count = 0
+
+    for event_id, name, event_date, event_time, location, summary in rows:
+        sort_key = event_date_sort_key(event_date, event_id)
+        if sort_key[0] != 0:
+            continue
+
+        lines.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:{event_id}-{user_hash}@instagram-flyer-bot",
+                f"DTSTAMP:{generated_at}",
+                f"SUMMARY:{escape_ical_text(name or 'Untitled Event')}",
+                f"LOCATION:{escape_ical_text(location)}",
+                f"DESCRIPTION:{escape_ical_text(summary)}",
+            ]
+        )
+        start_time = None
+        for time_format in ("%I:%M %p", "%I:%M%p", "%I %p", "%H:%M", "%H:%M:%S"):
+            try:
+                start_time = datetime.strptime(
+                    (event_time or "").strip().upper(), time_format
+                ).time()
+                break
+            except ValueError:
+                continue
+
+        if start_time:
+            start = datetime.combine(sort_key[1], start_time).replace(
+                tzinfo=EVENT_TIMEZONE
+            )
+            start = start.astimezone(timezone.utc)
+            end = start + timedelta(hours=1)
+            lines.extend(
+                [
+                    f"DTSTART:{start.strftime('%Y%m%dT%H%M%SZ')}",
+                    f"DTEND:{end.strftime('%Y%m%dT%H%M%SZ')}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"DTSTART;VALUE=DATE:{sort_key[1].strftime('%Y%m%d')}",
+                    f"DTEND;VALUE=DATE:{(sort_key[1] + timedelta(days=1)).strftime('%Y%m%d')}",
+                ]
+            )
+
+        lines.append("END:VEVENT")
+        included_count += 1
+
+    lines.append("END:VCALENDAR")
+    content = "\r\n".join(fold_ical_line(line) for line in lines) + "\r\n"
+    return content, included_count, len(rows) - included_count
 
 
 async def parse_flyer(image_url: str, caption_text: Optional[str] = None) -> Optional[dict]:
