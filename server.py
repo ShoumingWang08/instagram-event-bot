@@ -1,7 +1,9 @@
 import os
 import json
+import re
 import sqlite3
 from collections import OrderedDict
+from datetime import date, datetime
 from typing import Optional
 from dotenv import load_dotenv
 import httpx
@@ -52,6 +54,44 @@ def init_db():
 init_db()
 
 
+def event_date_sort_key(event_date: Optional[str], event_id: int) -> tuple[int, date, int]:
+    date_text = (event_date or "").strip()
+    date_text = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", date_text, flags=re.IGNORECASE)
+    date_text = re.sub(
+        r"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s*",
+        "",
+        date_text,
+        flags=re.IGNORECASE,
+    )
+
+    date_formats = (
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%B %d %Y",
+        "%b %d %Y",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+        "%Y-%m-%d",
+    )
+    for date_format in date_formats:
+        try:
+            return (0, datetime.strptime(date_text, date_format).date(), event_id)
+        except ValueError:
+            continue
+
+    today = date.today()
+    for year in range(today.year, today.year + 9):
+        for date_format in ("%B %d %Y", "%b %d %Y"):
+            try:
+                parsed_date = datetime.strptime(f"{date_text} {year}", date_format).date()
+                if parsed_date >= today:
+                    return (0, parsed_date, event_id)
+            except ValueError:
+                continue
+
+    return (1, date.max, event_id)
+
+
 def save_event(user_id: str, event_data: dict):
     with sqlite3.connect(DB_FILE) as conn:
         cursor = conn.cursor()
@@ -89,6 +129,7 @@ def get_user_schedule(user_id: str) -> str:
     if not rows:
         return "Your schedule is empty! Send me an event flyer or shared post to add one."
 
+    rows.sort(key=lambda row: event_date_sort_key(row[2], row[0]))
     schedule_lines = ["YOUR SAVED EVENTS SCHEDULE:"]
     for idx, (event_id, name, event_date, event_time, loc) in enumerate(rows, start=1):
         display_name = (name or "Untitled Event").strip()
@@ -122,6 +163,7 @@ def delete_user_event_by_index(user_id: str, index: int) -> str:
             (user_id,),
         )
         rows = cursor.fetchall()
+        rows.sort(key=lambda row: event_date_sort_key(row[2], row[0]))
 
         if index < 1 or index > len(rows):
             return f"❌ Invalid event number. You have {len(rows)} event(s) saved. Type 'schedule' to check."
