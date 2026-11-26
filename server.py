@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import httpx
 from fastapi import FastAPI, Request, Response, BackgroundTasks
+from fastapi.responses import HTMLResponse
 import google.generativeai as genai
 
 load_dotenv()
@@ -324,9 +325,10 @@ def create_calendar_export_link(user_id: str, base_url: str) -> str:
         )
         conn.commit()
 
-    link = f"{base_url.rstrip('/')}/calendar/{token}.ics"
+    link = f"{base_url.rstrip('/')}/calendar/{token}"
     message = (
-        f"Download {included_count} saved event(s) for Google Calendar:\n{link}\n\n"
+        f"Open this page to download {included_count} saved event(s) "
+        f"for Google Calendar:\n{link}\n\n"
         "Then import the downloaded file in Google Calendar under "
         "Settings > Import & export > Import. "
         "This download link expires in 7 days."
@@ -462,6 +464,63 @@ async def verify_webhook(request: Request):
         print("\n Webhook handshake verified by Meta!")
         return Response(content=params.get("hub.challenge"), media_type="text/plain")
     return Response(content="Verification failed", status_code=403)
+
+
+@app.get("/calendar/{token}")
+async def calendar_export_page(token: str):
+    if token.endswith(".ics"):
+        return await download_calendar(token[:-4])
+
+    user_id = get_calendar_export_user(token)
+    if user_id is None:
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html><meta name='viewport' "
+                "content='width=device-width, initial-scale=1'>"
+                "<title>Calendar link expired</title>"
+                "<body><h1>Calendar link expired</h1>"
+                "<p>Return to Instagram and send 'calendar' to get a new link.</p>"
+                "</body></html>"
+            ),
+            status_code=404,
+        )
+
+    _, included_count, _ = create_calendar_ics(user_id)
+    if included_count == 0:
+        return HTMLResponse(
+            content=(
+                "<!doctype html><html><meta name='viewport' "
+                "content='width=device-width, initial-scale=1'>"
+                "<title>No events to export</title>"
+                "<body><h1>No events to export</h1>"
+                "<p>There are no saved events with usable dates.</p>"
+                "</body></html>"
+            ),
+            status_code=404,
+        )
+
+    return HTMLResponse(
+        content=(
+            "<!doctype html><html lang='en'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<meta charset='utf-8'>"
+            "<title>Import saved events</title>"
+            "<body style='font-family:system-ui,sans-serif;max-width:36rem;"
+            "margin:3rem auto;padding:0 1rem;line-height:1.5'>"
+            "<h1>Your saved events</h1>"
+            f"<p>{included_count} event(s) are ready to import into Google Calendar.</p>"
+            f"<p><a href='/calendar/{token}.ics' download='saved-events.ics' "
+            "style='display:inline-block;padding:.8rem 1rem;background:#1967d2;"
+            "color:white;border-radius:.4rem;text-decoration:none'>"
+            "Download calendar file</a></p>"
+            "<p>After downloading, open Google Calendar and choose "
+            "<strong>Settings &gt; Import &amp; export &gt; Import</strong>, "
+            "then select the downloaded .ics file.</p>"
+            "<p>This link expires in 7 days.</p>"
+            "</body></html>"
+        ),
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @app.get("/calendar/{token}.ics")
