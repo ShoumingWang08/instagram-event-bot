@@ -2,6 +2,7 @@ import hashlib
 import os
 import json
 import re
+import secrets
 import sqlite3
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
@@ -24,6 +25,7 @@ PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOT_ACCOUNT_ID = os.getenv("BOT_ACCOUNT_ID", "17841470369222547")
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar.db")
+CALENDAR_EXPORT_TOKEN_TTL = timedelta(days=7)
 EVENT_TIMEZONE = ZoneInfo(os.getenv("EVENT_TIMEZONE", "America/New_York"))
 
 PROCESSED_MIDS: "OrderedDict[str, None]" = OrderedDict()
@@ -50,6 +52,15 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_exports (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+            """
         )
         conn.commit()
 
@@ -148,6 +159,7 @@ def get_user_schedule(user_id: str) -> str:
         "\n\n--------------------\n\n"
         "Tips:\n"
         "- Type 'delete <#>' to remove an item (e.g. 'delete 1')\n"
+        "- Type 'calendar' to download all events for Google Calendar\n"
         "- Type 'clear' to reset all"
     )
     return "\n".join(schedule_lines)
@@ -292,6 +304,62 @@ def create_calendar_ics(user_id: str) -> tuple[str, int, int]:
     return content, included_count, len(rows) - included_count
 
 
+def create_calendar_export_link(user_id: str, base_url: str) -> str:
+    _, included_count, skipped_count = create_calendar_ics(user_id)
+    if included_count == 0:
+        return "There are no saved events with usable dates to export."
+
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    expires_at = now + CALENDAR_EXPORT_TOKEN_TTL
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.execute(
+            "DELETE FROM calendar_exports WHERE expires_at <= ?",
+            (now.isoformat(),),
+        )
+        conn.execute(
+            "INSERT INTO calendar_exports (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (token_hash, user_id, expires_at.isoformat()),
+        )
+        conn.commit()
+
+    link = f"{base_url.rstrip('/')}/calendar/{token}.ics"
+    message = (
+        f"Download {included_count} saved event(s) for Google Calendar:\n{link}\n\n"
+        "Then import the downloaded file in Google Calendar under "
+        "Settings > Import & export > Import. "
+        "This download link expires in 7 days."
+    )
+    return message
+
+
+def get_calendar_export_user(token: str) -> Optional[str]:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT user_id, expires_at FROM calendar_exports WHERE token_hash = ?",
+            (token_hash,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return None
+
+    try:
+        expires_at = datetime.fromisoformat(row[1])
+    except ValueError as error:
+        print(f"[ERROR] Invalid calendar export expiration for token hash {token_hash}: {error}")
+        return None
+
+    if expires_at.tzinfo is None:
+        print(f"[ERROR] Calendar export expiration has no timezone for token hash {token_hash}.")
+        return None
+    if expires_at <= datetime.now(timezone.utc):
+        return None
+    return row[0]
+
+
 async def parse_flyer(image_url: str, caption_text: Optional[str] = None) -> Optional[dict]:
     if not image_url or not image_url.startswith("http"):
         print(f"[ERROR] Invalid image URL: {image_url}")
@@ -396,6 +464,29 @@ async def verify_webhook(request: Request):
     return Response(content="Verification failed", status_code=403)
 
 
+@app.get("/calendar/{token}.ics")
+async def download_calendar(token: str):
+    user_id = get_calendar_export_user(token)
+    if user_id is None:
+        return Response(content="Calendar link is invalid or expired.", status_code=404)
+
+    calendar_content, included_count, _ = create_calendar_ics(user_id)
+    if included_count == 0:
+        return Response(
+            content="No events with a usable date are available to export.",
+            status_code=404,
+        )
+
+    return Response(
+        content=calendar_content,
+        media_type="text/calendar; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="saved-events.ics"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @app.post("/webhook")
 async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     data = await request.json()
@@ -448,6 +539,14 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 
             if image_url:
                 background_tasks.add_task(process_flyer_task, sender_id, image_url, caption_text)
+
+            elif text_body == "calendar":
+                calendar_message = create_calendar_export_link(
+                    sender_id, str(request.base_url)
+                )
+                background_tasks.add_task(
+                    send_instagram_message, sender_id, calendar_message
+                )
 
             elif text_body in ["schedule", "sched", "events", "list"]:
                 schedule_text = get_user_schedule(sender_id)
