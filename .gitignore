@@ -1,5 +1,6 @@
 .env
 calendar.db
+calendar_backup.db
 __pycache__/
 *.pyc
 .DS_Store

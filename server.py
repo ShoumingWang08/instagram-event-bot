@@ -333,6 +333,11 @@ def create_calendar_export_link(user_id: str, base_url: str) -> str:
         "Settings > Import & export > Import. "
         "This download link expires in 7 days."
     )
+    if skipped_count:
+        message += (
+            f"\n{skipped_count} event(s) were skipped because their dates "
+            "could not be read."
+        )
     return message
 
 
@@ -529,11 +534,16 @@ async def download_calendar(token: str):
     if user_id is None:
         return Response(content="Calendar link is invalid or expired.", status_code=404)
 
-    calendar_content, included_count, _ = create_calendar_ics(user_id)
+    calendar_content, included_count, skipped_count = create_calendar_ics(user_id)
     if included_count == 0:
         return Response(
             content="No events with a usable date are available to export.",
             status_code=404,
+        )
+    if skipped_count:
+        print(
+            f"[INFO] Calendar export for user {user_id} skipped "
+            f"{skipped_count} event(s) with unrecognized dates."
         )
 
     return Response(
@@ -607,7 +617,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
                     send_instagram_message, sender_id, calendar_message
                 )
 
-            elif text_body in ["schedule", "sched", "events", "list"]:
+            elif text_body in ["schedule", "shcuedle", "sched", "events", "list"]:
                 schedule_text = get_user_schedule(sender_id)
                 background_tasks.add_task(send_instagram_message, sender_id, schedule_text)
 
